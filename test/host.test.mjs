@@ -44,6 +44,7 @@ class ShellMock {
         cwd: spec.workdir,
         timeout: spec.timeoutMs,
         maxBuffer: 1024 * 1024,
+        signal: spec.signal,
       })
       return {
         result: async () => ({
@@ -106,9 +107,9 @@ function makeSubagents({ judge, lane } = {}) {
   return {
     calls,
     async startActivation(spec) {
-      calls.push(spec)
-      const isJudge = spec.label === 'lanes-judge'
-      const handler = isJudge ? judge : lane
+    calls.push(spec)
+    const isJudge = spec.label === 'lanes-judge'
+    const handler = isJudge ? judge : lane
       const value = handler ? handler(spec) : { stopReason: 'completed', structured: { summary: 'ok', files: [] } }
       if (value instanceof Error) throw value
       return {
@@ -146,7 +147,7 @@ function makeContext({ dir, subagents, agent }) {
   return { ctx, commands, effects }
 }
 
-async function invoke(commands, name, rawInput, agent) {
+async function invoke(commands, name, rawInput, agent, signal = new AbortController().signal) {
   const definition = commands.get(name)
   assert.ok(definition, `command ${name} should be registered`)
   return definition.handler({
@@ -154,7 +155,7 @@ async function invoke(commands, name, rawInput, agent) {
     agent,
     rawInput,
     attachments: [],
-    signal: new AbortController().signal,
+    signal,
   })
 }
 
@@ -394,4 +395,138 @@ test('queue contract has no acceptance fields and /p treats pipes as literal tex
   assert.equal('contract' in value.lanes[0], false)
   assert.equal('command' in value.lanes[0], false)
   assert.equal('exitCode' in value.lanes[0], false)
+})
+
+test('commit message never interpolates demand text into the shell', async t => {
+  const dir = await makeRepo(t)
+  const marker = join(tmpdir(), `queue-pro-injected-${process.pid}`)
+  await rm(marker, { force: true })
+  t.after(() => rm(marker, { force: true }))
+  const agent = makeAgent([message('m1', `update $(touch ${marker})`)])
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: true, conflict: true, reason: 'same file' } }),
+    lane: async spec => {
+      await writeFile(join(spec.cwd, 'a.txt'), 'safe change\n')
+      return { stopReason: 'completed', structured: { summary: 'updated', files: ['a.txt'] } }
+    },
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  apply(ctx, {})
+  await invoke(commands, 'lanes-promote', 'm1', agent)
+  await waitForState(commands, agent, lane => lane.state === 'merged')
+  await assert.rejects(access(marker))
+})
+
+test('lane questions are routed through send_message instead of ask_user_question', async t => {
+  const dir = await makePlainDir(t)
+  const agent = makeAgent([message('m1', 'explain this')])
+  let prompt = ''
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: false, conflict: false, reason: 'read only' } }),
+    lane: async spec => {
+      prompt = spec.prompt[0].text
+      return { stopReason: 'completed', structured: { summary: 'done', files: [] } }
+    },
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  apply(ctx, {})
+  await invoke(commands, 'lanes-promote', 'm1', agent)
+  assert.match(prompt, /send_message/)
+  assert.match(prompt, /ask_user_question（子代理调用会被拒绝）/)
+})
+
+test('pre-existing MERGE_HEAD is never aborted by an automatic lane merge', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([message('m1', 'update a.txt')])
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: true, conflict: true, reason: 'same file' } }),
+    lane: async spec => {
+      await writeFile(join(spec.cwd, 'a.txt'), 'lane change\n')
+      return { stopReason: 'completed', structured: { summary: 'updated', files: ['a.txt'] } }
+    },
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  // Simulate a merge already in progress before the lane finishes.
+  await writeFile(join(dir, '.git', 'MERGE_HEAD'), `${git(dir, 'rev-parse', 'HEAD')}\n`)
+  apply(ctx, {})
+  await invoke(commands, 'lanes-promote', 'm1', agent)
+  const lane = await waitForState(commands, agent, item => item.state === 'done' && item.mergeError !== '')
+  assert.match(lane.mergeError, /已有进行中的合并/)
+  assert.equal(git(dir, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'), git(dir, 'rev-parse', 'HEAD'))
+  assert.equal(ctx.shell.calls.some(call => call.command.includes('merge --abort')), false)
+})
+
+test('isolated judgement fails closed when the repository probe fails', async t => {
+  const dir = await makeRepo(t)
+  const queued = message('m1', 'update a.txt')
+  const agent = makeAgent([queued])
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: true, conflict: true, reason: 'same file' } }),
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  const original = ctx.shell.execute.bind(ctx.shell)
+  ctx.shell.execute = async spec => {
+    if (spec.command.includes('rev-parse --show-toplevel')) {
+      return { result: async () => ({ exitCode: null, stdout: { text: '' }, stderr: { text: '' }, timedOut: false, aborted: false, failure: 'probe failed' }) }
+    }
+    return original(spec)
+  }
+  apply(ctx, {})
+  const result = await invoke(commands, 'lanes-promote', 'm1', agent)
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /无法确认 git 仓库状态/)
+  assert.equal(agent.inbox.nextTurn[0].id, 'm1')
+  assert.equal(ctx.shell.calls.some(call => call.command.includes('worktree add')), false)
+  assert.equal(subagents.calls.length, 1)
+})
+
+test('startup cleanup uses a fresh signal after cancellation', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([message('m1', 'update a.txt')])
+  const controller = new AbortController()
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: true, conflict: true, reason: 'same file' } }),
+    lane: () => {
+      controller.abort()
+      throw new Error('cancelled')
+    },
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  apply(ctx, {})
+  const result = await invoke(commands, 'lanes-promote', 'm1', agent, controller.signal)
+  assert.equal(result.kind, 'error')
+  const cleanupCalls = ctx.shell.calls.filter(call => call.command.includes('worktree remove') || call.command.includes('branch -D'))
+  assert.ok(cleanupCalls.length >= 2)
+  assert.ok(cleanupCalls.every(call => call.signal && call.signal.aborted === false))
+})
+
+test('mirrored subdirectory cwd maps the worktree from the repository root', async t => {
+  const repo = await makeRepo(t)
+  const execBase = join(repo, 'sub')
+  await mkdir(execBase)
+  const base = join(tmpdir(), `queue-pro-mirror-${process.pid}`, repo, 'sub')
+  await mkdir(base, { recursive: true })
+  t.after(() => rm(join(tmpdir(), `queue-pro-mirror-${process.pid}`), { recursive: true, force: true }))
+  const agent = makeAgent([message('m1', 'update a.txt')])
+  let laneCwd = ''
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: true, conflict: true, reason: 'same file' } }),
+    lane: async spec => {
+      laneCwd = spec.cwd
+      return { stopReason: 'completed', structured: { summary: 'noop', files: [] } }
+    },
+  })
+  const { ctx, commands } = makeContext({ dir: base, subagents, agent })
+  const original = ctx.shell.execute.bind(ctx.shell)
+  ctx.shell.execute = async spec => {
+    if (spec.command === 'pwd') {
+      return { result: async () => ({ exitCode: 0, stdout: { text: `${execBase}\n` }, stderr: { text: '' }, timedOut: false, aborted: false }) }
+    }
+    return original(spec)
+  }
+  apply(ctx, {})
+  const result = await invoke(commands, 'lanes-promote', 'm1', agent)
+  assert.equal(result.kind, 'success')
+  const expectedRoot = `${base.slice(0, base.length - execBase.length)}${repo}`
+  assert.ok(laneCwd.startsWith(`${expectedRoot}/.dsh/lanes/`), laneCwd)
 })

@@ -109,7 +109,7 @@ function lanePrompt(lane) {
     '1. 遵守上面的目录与分支约束。',
     '2. 自主完成需求：能自测就用 bash 跑项目现有相关测试，跑不通就继续改，最多 5 轮。',
     '3. 结束后必须调用结构化结果工具回报：summary（做了什么、是否自测通过）、files（改动文件列表）。',
-    '4. 信息不足时可以提问（问题会回到用户的会话里，由用户回答后你继续）；',
+    '4. 信息不足时不要调用 ask_user_question（子代理调用会被拒绝）；改用 send_message 向父会话（lead）提出一个简短、明确的问题，然后等待回复。',
     '   若你判断等待成本高于收益，也可以直接按最小可行实现推进，并在 summary 里写明所采取的假设。',
   ].join('\n')
 }
@@ -214,8 +214,11 @@ export function apply(ctx, config) {
         await new Promise(resolve => setTimeout(resolve, 1000))
         continue
       }
+      // Never interpolate user demand text into a shell command. A numeric
+      // lane id is safe even under danger-full-access; arbitrary text could
+      // contain $(...) or backticks and execute in the Host shell.
       const committed = await exec(
-        `git -C ${JSON.stringify(lane.containerPath)} commit -q -m ${JSON.stringify(`queued: ${clipLine(lane.demand, 60)}`)}`,
+        `git -C ${JSON.stringify(lane.containerPath)} commit -q -m ${JSON.stringify(`queued lane ${lane.id}`)}`,
         lane.baseDir,
         120_000,
       )
@@ -234,6 +237,18 @@ export function apply(ctx, config) {
    */
   async function mergeLane(lane, base, signal) {
     const at = `git -C ${JSON.stringify(lane.execBase)}`
+    // Never abort a merge that was already in progress before this lane.
+    const before = await exec(`${at} rev-parse -q --verify MERGE_HEAD`, base, 30_000, signal)
+    if (before.exitCode === 0) {
+      lane.merged = false
+      lane.mergeError = '主工作树已有进行中的合并，已拒绝自动合入'
+      return { ok: false }
+    }
+    if (before.exitCode === null) {
+      lane.merged = false
+      lane.mergeError = '无法确认主工作树的合并状态，已拒绝自动合入'
+      return { ok: false }
+    }
     const merged = await exec(
       `${at} merge --no-ff ${JSON.stringify(lane.branch)} --no-edit`,
       base,
@@ -253,7 +268,14 @@ export function apply(ctx, config) {
       }
       return { ok: true }
     }
-    await exec(`${at} merge --abort`, base, 60_000, signal)
+    // Abort only when MERGE_HEAD points at this lane's tip. If another
+    // process started a merge after our pre-check, leave it untouched.
+    const laneTip = await exec(`${at} rev-parse ${JSON.stringify(lane.branch)}`, base, 30_000, signal)
+    const after = await exec(`${at} rev-parse -q --verify MERGE_HEAD`, base, 30_000, signal)
+    const heads = after.exitCode === 0 ? after.stdout.trim().split(/\s+/) : []
+    if (laneTip.exitCode === 0 && heads.includes(laneTip.stdout.trim())) {
+      await exec(`${at} merge --abort`, base, 60_000, signal)
+    }
     lane.merged = false
     lane.mergeError = clipLine(merged.stderr || merged.failure, ERROR_CLIP)
     return { ok: false }
@@ -309,6 +331,16 @@ export function apply(ctx, config) {
           }
           const result = await mergeLane(lane, lane.baseDir, lane.controller ? lane.controller.signal : undefined)
           lane.state = result.ok ? 'merged' : 'done'
+          if (!result.ok && lane.agent && typeof lane.agent.followup === 'function') {
+            try {
+              lane.agent.followup({
+                content: [{ type: 'text', text: `并行台：车道 #${lane.id} 未能自动合入。${lane.mergeError || '请检查分支与工作树。'}分支 ${lane.branch} 已保留。` }],
+                source: { kind: 'farmers', form: 'notice', summary: `lane ${lane.id} merge failed` },
+              })
+            } catch {
+              // The status query still exposes mergeError.
+            }
+          }
         } catch (error) {
           lane.mergeError = clipLine(error instanceof Error ? error.message : String(error), ERROR_CLIP)
           lane.state = 'done'
@@ -366,12 +398,22 @@ export function apply(ctx, config) {
     // lane is created in the git view and handed to the agent in the session
     // view, where both its bash and its file tools resolve the same place.
     const sameFilesystemRoot = base === repoRoot || base.startsWith(`${repoRoot}/`)
-    const agentWorktree = isolated && !sameFilesystemRoot && worktree.startsWith(repoRoot)
-      ? `${base}${worktree.slice(repoRoot.length)}`
-      : worktree
+    let agentWorktree = worktree
+    if (isolated && !sameFilesystemRoot && worktree.startsWith(repoRoot)) {
+      if (base.endsWith(execBase)) {
+        // Mirror root plus a subdirectory cwd: map the repository root, not
+        // the subdirectory, otherwise `<base>/.dsh/lanes` points one level too
+        // deep (e.g. /repo/sub/.dsh instead of /repo/.dsh).
+        const hostRepoRoot = `${base.slice(0, base.length - execBase.length)}${repoRoot}`
+        agentWorktree = `${hostRepoRoot}${worktree.slice(repoRoot.length)}`
+      } else {
+        agentWorktree = `${base}${worktree.slice(repoRoot.length)}`
+      }
+    }
     const lane = {
       id: laneId,
       sessionId: invocation.agent.id,
+      agent: invocation.agent,
       mode: isolated ? 'isolated' : 'shared',
       baseDir: base,
       execBase,
@@ -439,8 +481,10 @@ export function apply(ctx, config) {
       lane.state = 'failed'
       lane.settled = true
       if (isolated) {
-        await exec(`git -C ${JSON.stringify(execBase)} worktree remove --force ${JSON.stringify(worktree)}`, base, 30_000, invocation.signal)
-        await exec(`git -C ${JSON.stringify(execBase)} branch -D ${JSON.stringify(branch)}`, base, 30_000, invocation.signal)
+        // Cleanup must survive cancellation of the operation that failed.
+        const cleanupSignal = new AbortController().signal
+        await exec(`git -C ${JSON.stringify(execBase)} worktree remove --force ${JSON.stringify(worktree)}`, base, 30_000, cleanupSignal)
+        await exec(`git -C ${JSON.stringify(execBase)} branch -D ${JSON.stringify(branch)}`, base, 30_000, cleanupSignal)
       }
       return {
         kind: 'error',
@@ -529,12 +573,17 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Whether the session's directory is inside a git repository. */
-  async function insideRepository(agent, signal) {
+  /**
+   * Tri-state repository probe: true = repo, false = definitely not a repo,
+   * null = the probe itself failed (timeout/cancel/infrastructure error).
+   */
+  async function repositoryState(agent, signal) {
     const base = await currentDirectory(agent, signal)
     const dir = await executorDirectory(base, signal)
     const probe = await exec(`git -C ${JSON.stringify(dir)} rev-parse --show-toplevel`, base, 30_000, signal)
-    return probe.exitCode === 0 && probe.stdout.trim() !== ''
+    if (probe.exitCode === 0 && probe.stdout.trim() !== '') return true
+    if (probe.exitCode === null) return null
+    return false
   }
 
   /**
@@ -729,9 +778,15 @@ export function apply(ctx, config) {
       const needsCode = judgement === null ? true : judgement.needsCode
       const conflict = judgement === null ? true : judgement.conflict
       let mode = 'shared'
-      if (needsCode && conflict) mode = 'isolated'
-      if (judgement === null && !(await insideRepository(agent, signal))) mode = 'shared'
-      else if (mode === 'isolated' && !(await insideRepository(agent, signal))) mode = 'shared'
+      if (judgement !== null && needsCode && conflict) mode = 'isolated'
+      if (mode === 'isolated' || judgement === null) {
+        const repoState = await repositoryState(agent, signal)
+        if (repoState === null) throw new Error('无法确认 git 仓库状态，已停止并行推进以避免覆盖主工作树')
+        if (mode === 'isolated' && repoState !== true) {
+          throw new Error('判定需要隔离，但当前目录不是 git 仓库；原消息已放回队列')
+        }
+        if (judgement === null) mode = repoState === true ? 'isolated' : 'shared'
+      }
       // `fork` seeds the child with the parent's completed-turn prefix and
       // excludes the in-flight turn, exactly matching "start from the end of
       // the previous turn" without copying partial work into the lane.
@@ -820,6 +875,9 @@ export function apply(ctx, config) {
             label: lane.demandLabel,
             branch: lane.branch,
             merged: lane.merged === true,
+            mergeError: typeof lane.mergeError === 'string' ? lane.mergeError : '',
+            worktree: typeof lane.worktree === 'string' ? lane.worktree : '',
+            worktreeRemoved: lane.worktreeRemoved === true,
             state: lane.state,
             summary: lane.summary,
           })),
