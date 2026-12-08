@@ -529,4 +529,5 @@ test('mirrored subdirectory cwd maps the worktree from the repository root', asy
   assert.equal(result.kind, 'success')
   const expectedRoot = `${base.slice(0, base.length - execBase.length)}${repo}`
   assert.ok(laneCwd.startsWith(`${expectedRoot}/.dsh/lanes/`), laneCwd)
+  await waitForState(commands, agent, lane => lane.state === 'merged')
 })
