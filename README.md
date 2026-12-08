@@ -5,20 +5,22 @@ Turn every queued message into a background lane, so a busy session keeps workin
 
 ## Features / 功能
 
-A DeepSeek Harness plugin. When a session is busy, each queued message becomes a background lane: it forks a subagent seeded with the previous turn's completed context.
+A DeepSeek Harness plugin. When a session is busy, each queued message becomes a background lane: it forks a subagent seeded with the completed turns so far. The in-flight turn is excluded.
 
-一个 DeepSeek Harness 插件。会话忙碌时，把每条排队消息变成一条后台车道：fork 一个子代理，继承上一轮已完成的上下文。
+一个 DeepSeek Harness 插件。会话忙碌时，把每条排队消息变成一条后台车道：fork 一个子代理，继承此前已完成的上下文，不包含当前尚未结束的 turn。
 
-- **Judged first / 先判定.** A judge subagent checks the workspace before any work starts. Pure read-only requests touch no git at all.
-  先由一个判定子代理检查工作区；纯查询类需求完全不碰 git。
+- **Context-aware judgement / 带上下文判定.** The judge is itself a `fork` subagent, so short replies such as “yes, clean it all up” are interpreted against the preceding conversation. Pure read-only requests touch no git at all.
+  判定器也使用 `fork`，能看到前文；像“都清了吧”这种短回复会结合上一轮理解。纯查询类需求完全不碰 git。
 - **Shared when safe / 安全时就共用.** Work that needs code changes and has no collision risk continues on the current branch, in the same workspace.
   需要改代码且无冲突风险时，在当前分支、同一工作区继续。
-- **Isolated only on conflict / 只在冲突时隔离.** A real collision risk is the only reason to spin up a fresh git worktree plus branch, so lanes never fight over the same tree.
-  只有真有冲突风险才会自动新建 git worktree + 分支隔离，车道之间不会抢同一棵工作树。
-- **Clean hand-off / 收尾干净.** When a lane finishes, its work is committed automatically, merged back with `merge --no-ff`, and the temporary worktree is removed.
-  车道完成后自动 commit，用 `merge --no-ff` 合回主分支，随后删除该 worktree。
+- **Isolated only on conflict / 只在冲突时隔离.** A real collision risk is the only reason to create a fresh git worktree plus branch.
+  只有真有冲突风险才会自动新建 git worktree + 分支隔离。
+- **Clean hand-off / 收尾干净.** A completed isolated lane is committed, merged back with `merge --no-ff`, and its temporary worktree and branch are removed. A merge conflict is aborted and the branch is kept for inspection.
+  隔离车道完成后自动 commit，用 `merge --no-ff` 合回主分支，并删除临时 worktree 与分支；若合并冲突则 abort，保留分支供检查。
 - **No extra sessions / 不新建会话.** Everything stays in the session you already have — no sidebar conversations are created.
   全程留在原会话里，不新建侧栏会话。
+- **Questions allowed / 允许提问.** A lane may ask for clarification when waiting is safer than guessing; otherwise it proceeds with a minimal implementation and records its assumptions.
+  信息不足时车道可以提问；如果等待成本更高，也可以按最小可行方案推进，并在结果里写明假设。
 
 ## Install / 安装
 
@@ -42,6 +44,17 @@ Or add it from the Plugins page. Requires DeepSeek Harness **0.2.3-alpha.4** or 
 This plugin does no acceptance judging: it moves work, it does not decide whether the work is good. Acceptance and racing are later milestones.
 
 本插件不做验收判定：它只负责搬活，不判断活干得好不好。验收与竞速属于后续里程碑。
+
+## Development / 开发
+
+```bash
+npm test
+npm run check
+```
+
+The tests use Node's built-in test runner and temporary git repositories. They cover queue promotion, context-aware judgement, shared and isolated modes, merge success/conflict, cleanup, rollback, attachment rejection, and the client slot contract.
+
+测试使用 Node 内置测试运行器与临时 git 仓库，覆盖排队转化、上下文判定、共享/隔离模式、合并成功与冲突、自动清理、失败回滚、附件拒绝以及客户端 slot 契约。
 
 ## Limitations / 限制
 

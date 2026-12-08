@@ -109,7 +109,8 @@ function lanePrompt(lane) {
     '1. 遵守上面的目录与分支约束。',
     '2. 自主完成需求：能自测就用 bash 跑项目现有相关测试，跑不通就继续改，最多 5 轮。',
     '3. 结束后必须调用结构化结果工具回报：summary（做了什么、是否自测通过）、files（改动文件列表）。',
-    '4. 不要向用户提问；信息不足时选择最小可行的实现，并在 summary 里写明假设。',
+    '4. 信息不足时可以提问（问题会回到用户的会话里，由用户回答后你继续）；',
+    '   若你判断等待成本高于收益，也可以直接按最小可行实现推进，并在 summary 里写明所采取的假设。',
   ].join('\n')
 }
 
@@ -483,8 +484,12 @@ export function apply(ctx, config) {
     const base = await currentDirectory(agent, signal)
     const execBase = await executorDirectory(base, signal)
     try {
+      // Fork (not spawn) so the judge sees the completed turns that gave the
+      // queued message its meaning — e.g. "yes, clean it all up" is a request
+      // to act on the immediately preceding offer, not a request to add a
+      // "clear all" feature to the plugin.
       const activation = await subagents.startActivation({
-        provider: 'spawn',
+        provider: 'fork',
         label: 'lanes-judge',
         parent: agent,
         cwd: base,

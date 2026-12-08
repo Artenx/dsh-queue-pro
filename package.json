@@ -1,6 +1,6 @@
 {
   "name": "dsh-queue-pro",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Queue message enhancer for DeepSeek Harness: turn a queued message into a background subagent lane that continues on the current branch when safe, or on its own branch when it would conflict, then merges back automatically.",
   "type": "module",
   "license": "MIT",
@@ -35,6 +35,10 @@
     "icon.svg",
     "README.md"
   ],
+  "scripts": {
+    "check": "node --check index.js && node --check client.js",
+    "test": "node --test test/*.test.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
