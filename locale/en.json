@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Queue message enhancer",
+    "description": "Enhances queued messages: while a session is busy, each queued row offers Start in parallel. The message leaves the queue and is carried by a background fork subagent (seeded with the completed turns so far), without blocking the current conversation or adding a sidebar session. The plugin judges first: read-only requests touch no git; code work with no collision risk continues on the current branch in the same workspace; only a real collision risk gets an isolated branch, merged back and cleaned up automatically. This plugin does no acceptance judging."
+  }
+}

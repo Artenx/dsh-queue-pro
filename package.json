@@ -1,0 +1,53 @@
+{
+  "name": "dsh-queue-pro",
+  "version": "0.1.0",
+  "description": "Queue message enhancer for DeepSeek Harness: turn a queued message into a background subagent lane that continues on the current branch when safe, or on its own branch when it would conflict, then merges back automatically.",
+  "type": "module",
+  "license": "MIT",
+  "private": false,
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "queue",
+    "subagent",
+    "worktree"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Artenx/dsh-queue-pro.git"
+  },
+  "homepage": "https://github.com/Artenx/dsh-queue-pro#readme",
+  "bugs": {
+    "url": "https://github.com/Artenx/dsh-queue-pro/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "^0.2.3-alpha.4"
+  }
+}

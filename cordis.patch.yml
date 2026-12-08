@@ -1,0 +1,4 @@
+- insert:
+    - id: queue-pro
+      name: 'dsh-queue-pro'
+      config: {}
