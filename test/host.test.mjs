@@ -82,9 +82,11 @@ function makeAgent(queue) {
   return {
     id: 'session-1',
     status: 'running',
+    session: { seq: 0, readEvents: async () => [] },
     followups: [],
     inbox: {
       nextTurn: queue,
+      nextStep: [],
       remove(id) {
         const index = this.nextTurn.findIndex(item => item.id === id)
         if (index < 0) return false
@@ -102,12 +104,25 @@ function makeAgent(queue) {
   }
 }
 
-function makeSubagents({ judge, lane } = {}) {
+function makeSubagents({ judge, lane, waitForTreeWork } = {}) {
   const calls = []
   return {
     calls,
+    registerProvider(provider) {
+      this.provider = provider
+      return () => {}
+    },
+    waitForTreeWork: waitForTreeWork || (async () => false),
     async startActivation(spec) {
     calls.push(spec)
+    if (this.provider && typeof this.provider.prepareContinuable === 'function' && spec.childId) {
+      const prepared = await this.provider.prepareContinuable({
+        sessionId: spec.childId,
+        parent: spec.parent,
+        signal: spec.signal,
+      })
+      spec.seed = prepared.seed || []
+    }
     const isJudge = spec.label === 'lanes-judge'
     const handler = isJudge ? judge : lane
       const value = handler ? handler(spec) : { stopReason: 'completed', structured: { summary: 'ok', files: [] } }
@@ -124,6 +139,7 @@ function makeSubagents({ judge, lane } = {}) {
 function makeContext({ dir, subagents, agent }) {
   const commands = new Map()
   const effects = []
+  const listeners = new Map()
   const ctx = {
     shell: new ShellMock(),
     get(name) {
@@ -137,6 +153,10 @@ function makeContext({ dir, subagents, agent }) {
       effects.push(dispose)
       return dispose
     },
+    on(name, listener) {
+      listeners.set(name, listener)
+      return () => listeners.delete(name)
+    },
     commands: {
       register(definition) {
         commands.set(definition.name, definition)
@@ -144,7 +164,7 @@ function makeContext({ dir, subagents, agent }) {
       },
     },
   }
-  return { ctx, commands, effects }
+  return { ctx, commands, effects, listeners }
 }
 
 async function invoke(commands, name, rawInput, agent, signal = new AbortController().signal) {
@@ -191,9 +211,9 @@ test('judge uses fork so it inherits completed conversation context', async t =>
   apply(ctx, {})
   const result = await invoke(commands, 'lanes-promote', 'm1', agent)
   assert.equal(result.kind, 'success')
-  assert.equal(subagents.calls[0].provider, 'fork')
+  assert.equal(subagents.calls[0].provider, 'queue-pro-fork')
   assert.equal(subagents.calls[0].label, 'lanes-judge')
-  assert.equal(subagents.calls[1].provider, 'fork')
+  assert.equal(subagents.calls[1].provider, 'queue-pro-fork')
   assert.match(subagents.calls[1].prompt[0].text, /yes, clean it all up/)
 })
 
@@ -529,5 +549,48 @@ test('mirrored subdirectory cwd maps the worktree from the repository root', asy
   assert.equal(result.kind, 'success')
   const expectedRoot = `${base.slice(0, base.length - execBase.length)}${repo}`
   assert.ok(laneCwd.startsWith(`${expectedRoot}/.dsh/lanes/`), laneCwd)
+  await waitForState(commands, agent, lane => lane.state === 'merged')
+})
+
+test('judge and lane both use the click-time completed-turn boundary', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([message('m1', 'continue')])
+  agent.session.seq = 3
+  agent.session.readEvents = async () => [
+    { seq: 0, type: 'turn/start' },
+    { seq: 1, type: 'user/message' },
+    { seq: 2, type: 'turn/end' },
+    { seq: 3, type: 'user/message' },
+    { seq: 4, type: 'turn/end' },
+  ]
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: false, conflict: false, reason: 'read only' } }),
+    lane: async () => ({ stopReason: 'completed', structured: { summary: 'done', files: [] } }),
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  apply(ctx, {})
+  const result = await invoke(commands, 'lanes-promote', 'm1', agent)
+  assert.equal(result.kind, 'success')
+  assert.deepEqual(subagents.calls[0].seed.map(event => event.seq), [0, 1, 2])
+  assert.deepEqual(subagents.calls[1].seed.map(event => event.seq), [0, 1, 2])
+})
+
+test('main turn stays open until its lane finishes', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([])
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const subagents = makeSubagents({ lane: () => gate, waitForTreeWork: () => gate })
+  const { ctx, commands, listeners } = makeContext({ dir, subagents, agent })
+  apply(ctx, {})
+  await invoke(commands, 'p', 'update a.txt', agent)
+  const listener = listeners.get('agent/turn-stopping')
+  assert.equal(typeof listener, 'function')
+  let settled = false
+  const waiting = listener({ agent, turn: 1, signal: new AbortController().signal }).then(() => { settled = true })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(settled, false)
+  release({ stopReason: 'completed', structured: { summary: 'done', files: [] } })
+  await waiting
   await waitForState(commands, agent, lane => lane.state === 'merged')
 })

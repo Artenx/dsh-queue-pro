@@ -119,7 +119,45 @@ export function apply(ctx, config) {
   /** @type {Map<number, object>} lane id → live lane record */
   const lanes = new Map()
   const reservations = new Set()
+  const pendingPromotions = new Set()
+  const forkBoundaries = new Map()
+  let forkProviderName = 'fork'
   let counter = 0
+
+  // The built-in fork provider snapshots at activation time. Queue promotion
+  // needs the stricter click-time boundary, so register a local provider that
+  // slices the parent log at the sequence captured when the user clicked.
+  const subagents = ctx.get('subagents')
+  if (subagents && typeof subagents.registerProvider === 'function') {
+    try {
+      subagents.registerProvider({
+        name: 'queue-pro-fork',
+        capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
+        inheritsParentContext: true,
+        async prepareContinuable(request) {
+          const boundary = forkBoundaries.get(request.sessionId)
+          const events = await request.parent.session.readEvents()
+          const eligible = boundary === undefined ? events : events.filter(event => event.seq <= boundary)
+          const lastEnd = eligible.findLast(event => event.type === 'turn/end')
+          return lastEnd === undefined ? {} : { seed: eligible.slice(0, lastEnd.seq + 1) }
+        },
+      })
+      forkProviderName = 'queue-pro-fork'
+    } catch {
+      // Fall back to the built-in fork provider if registration is unavailable.
+    }
+  }
+
+  /** Start a fork child with an explicit click-time context boundary. */
+  async function startForkActivation(spec, boundarySeq) {
+    const childId = `queue-pro-${globalThis.crypto.randomUUID()}`
+    forkBoundaries.set(childId, boundarySeq)
+    try {
+      return await subagents.startActivation({ ...spec, provider: forkProviderName, childId })
+    } finally {
+      forkBoundaries.delete(childId)
+    }
+  }
 
   /**
    * Run one shell command through the host's `shell` seam.
@@ -457,7 +495,7 @@ export function apply(ctx, config) {
     lane.state = 'running'
 
     try {
-      const activation = await subagents.startActivation({
+      const activationSpec = {
         provider: backend,
         label: `lane-${laneId}`,
         name: `lane-${runId}-${laneId}`,
@@ -469,7 +507,10 @@ export function apply(ctx, config) {
           : controller.signal,
         delivery: 'parent',
         outputSchema: OUTPUT_SCHEMA,
-      })
+      }
+      const activation = backend === 'fork'
+        ? await startForkActivation(activationSpec, options.boundarySeq)
+        : await subagents.startActivation(activationSpec)
       lane.activation = activation
       lane.childId = activation.childId
       activation.result.then(
@@ -522,8 +563,7 @@ export function apply(ctx, config) {
    * the live working tree itself, so uncommitted edits are visible evidence.
    * A null answer means the judgement could not be made.
    */
-  async function judgeDemand(agent, demand, signal) {
-    const subagents = ctx.get('subagents')
+  async function judgeDemand(agent, demand, signal, boundarySeq) {
     if (!subagents) return null
     const base = await currentDirectory(agent, signal)
     const execBase = await executorDirectory(base, signal)
@@ -532,8 +572,7 @@ export function apply(ctx, config) {
       // queued message its meaning — e.g. "yes, clean it all up" is a request
       // to act on the immediately preceding offer, not a request to add a
       // "clear all" feature to the plugin.
-      const activation = await subagents.startActivation({
-        provider: 'fork',
+      const activation = await startForkActivation({
         label: 'lanes-judge',
         parent: agent,
         cwd: base,
@@ -558,7 +597,7 @@ export function apply(ctx, config) {
           '  规则：需求要改的文件与未提交改动高度重叠 → true；只读/无关文件 → false；不确定时取 true（宁可隔离）。',
           '- reason：一句话说明理由。',
         ].join('\n') }],
-      })
+      }, boundarySeq)
       const result = await Promise.resolve(activation.result)
       try { void activation.dispose().catch(() => {}) } catch { /* ignore */ }
       const structured = result && typeof result === 'object' ? result.structured : undefined
@@ -771,10 +810,14 @@ export function apply(ctx, config) {
     const text = messageText(message)
     if (text === '') return { ok: false, text: '这条消息没有可执行的文本。' }
     const demand = text
+    // Synchronous click-time cut. Later turns completed while the judge or
+    // worktree setup runs must not leak into this lane's context.
+    const boundarySeq = agent.session && Number.isSafeInteger(agent.session.seq) ? agent.session.seq : -1
+    pendingPromotions.add(sessionId)
 
     try {
       agent.inbox.remove(message.id)
-      const judgement = await judgeDemand(agent, demand, signal)
+      const judgement = await judgeDemand(agent, demand, signal, boundarySeq)
       const needsCode = judgement === null ? true : judgement.needsCode
       const conflict = judgement === null ? true : judgement.conflict
       let mode = 'shared'
@@ -790,7 +833,7 @@ export function apply(ctx, config) {
       // `fork` seeds the child with the parent's completed-turn prefix and
       // excludes the in-flight turn, exactly matching "start from the end of
       // the previous turn" without copying partial work into the lane.
-      const result = await startLane({ agent, signal }, demand, { backend: 'fork', mode })
+      const result = await startLane({ agent, signal }, demand, { backend: 'fork', mode, boundarySeq })
       if (result.kind === 'error') throw new Error(result.text)
       return { ok: true, laneId: result.laneId, text: result.text }
     } catch (error) {
@@ -806,8 +849,40 @@ export function apply(ctx, config) {
         // The original message remains in the log even if restoration fails.
       }
       return { ok: false, text: `${error instanceof Error ? error.message : String(error)} 原消息已尝试放回队列；若未恢复，请重发该消息。` }
+    } finally {
+      pendingPromotions.delete(sessionId)
     }
   }
+
+  /** Whether this session still has a lane that the main turn should wait for. */
+  function hasActiveLanes(sessionId) {
+    return pendingPromotions.has(sessionId) || reservations.has(sessionId)
+      || [...lanes.values()].some(lane => lane.sessionId === sessionId
+      && (lane.state === 'starting' || lane.state === 'running' || lane.state === 'merging'))
+  }
+
+  /**
+   * Keep the main turn open while its lanes run. If a lane sends a question or
+   * other fresh input to the parent, yield immediately so the parent can
+   * answer it; the next turn-stopping pass will wait again.
+   */
+  ctx.effect(() => ctx.on('agent/turn-stopping', async payload => {
+    const agent = payload && payload.agent
+    if (!agent || !hasActiveLanes(agent.id)) return
+    if (!subagents || typeof subagents.waitForTreeWork !== 'function') return
+    if (payload.signal && payload.signal.aborted) return
+    while (hasActiveLanes(agent.id)) {
+      if (payload.signal && payload.signal.aborted) return
+      if (agent.inbox && (agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0)) return
+      await Promise.race([
+        Promise.resolve().then(() => subagents.waitForTreeWork(agent)).catch(() => false),
+        new Promise(resolve => setTimeout(resolve, 200)),
+      ])
+      // `waitForTreeWork` may resolve immediately for an idle tree; always
+      // yield once so the loop cannot spin in a microtask starvation cycle.
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+  }))
 
   ctx.effect(() => ctx.commands.register({
     name: COMMAND_NAME,
@@ -841,7 +916,10 @@ export function apply(ctx, config) {
 
       const demand = raw.trim()
       if (demand === '') return { kind: 'error', text: `并行台：需求为空。${USAGE}` }
-      return startLane(invocation, demand)
+      const boundarySeq = invocation.agent.session && Number.isSafeInteger(invocation.agent.session.seq)
+        ? invocation.agent.session.seq
+        : -1
+      return startLane(invocation, demand, { boundarySeq })
     },
   }))
 
