@@ -594,3 +594,95 @@ test('main turn stays open until its lane finishes', async t => {
   await waiting
   await waitForState(commands, agent, lane => lane.state === 'merged')
 })
+
+test('/p uses the click-time fork provider and boundary', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([])
+  // seq 1 is the click point: only the turn ending at seq 0 may be inherited.
+  agent.session.seq = 1
+  agent.session.readEvents = async () => [
+    { seq: 0, type: 'turn/end' },
+    { seq: 1, type: 'user/message' },
+    { seq: 2, type: 'turn/end' },
+  ]
+  const subagents = makeSubagents({
+    lane: async () => ({ stopReason: 'completed', structured: { summary: 'ok', files: [] } }),
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  apply(ctx, {})
+  const result = await invoke(commands, 'p', 'update a.txt', agent)
+  assert.equal(result.kind, 'success')
+  assert.equal(subagents.calls[0].provider, 'queue-pro-fork')
+  assert.deepEqual(subagents.calls[0].seed.map(event => event.seq), [0])
+})
+
+test('a lane still merging occupies a concurrency slot', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([])
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const subagents = makeSubagents({
+    lane: async () => ({ stopReason: 'completed', structured: { summary: 'ok', files: [] } }),
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  const original = ctx.shell.execute.bind(ctx.shell)
+  ctx.shell.execute = async spec => {
+    if (spec.command.includes('add -A')) await gate
+    return original(spec)
+  }
+  apply(ctx, { maxLanes: 1 })
+  const first = await invoke(commands, 'p', 'update a.txt', agent)
+  assert.equal(first.kind, 'success')
+  await waitForState(commands, agent, lane => lane.state === 'merging')
+  const second = await invoke(commands, 'p', 'update b.txt', agent)
+  assert.equal(second.kind, 'error')
+  assert.match(second.text, /已达并行上限/)
+  release()
+  await waitForState(commands, agent, lane => lane.state === 'merged', 10000)
+})
+
+test('commit failure notifies the session instead of failing silently', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([message('m1', 'update a.txt')])
+  const subagents = makeSubagents({
+    judge: async () => ({ stopReason: 'completed', structured: { needsCode: true, conflict: true, reason: 'same file' } }),
+    lane: async spec => {
+      await writeFile(join(spec.cwd, 'a.txt'), 'lane change\n')
+      return { stopReason: 'completed', structured: { summary: 'updated', files: ['a.txt'] } }
+    },
+  })
+  const { ctx, commands } = makeContext({ dir, subagents, agent })
+  const original = ctx.shell.execute.bind(ctx.shell)
+  ctx.shell.execute = async spec => {
+    if (/git -C .* commit -q/.test(spec.command)) {
+      return { result: async () => ({ exitCode: 1, stdout: { text: '' }, stderr: { text: 'commit refused' }, timedOut: false, aborted: false }) }
+    }
+    return original(spec)
+  }
+  apply(ctx, {})
+  await invoke(commands, 'lanes-promote', 'm1', agent)
+  const lane = await waitForState(commands, agent, item => item.state === 'done' && item.mergeError !== '', 10000)
+  assert.match(lane.mergeError, /未能提交/)
+  const notice = agent.followups.find(item => JSON.stringify(item.content).includes('未能提交'))
+  assert.ok(notice, 'commit failure must reach the session as a notice')
+})
+
+test('main turn stops waiting once the wait timeout expires', async t => {
+  const dir = await makeRepo(t)
+  const agent = makeAgent([])
+  const subagents = makeSubagents({
+    lane: () => new Promise(() => {}),
+    waitForTreeWork: () => new Promise(() => {}),
+  })
+  const { ctx, commands, listeners } = makeContext({ dir, subagents, agent })
+  apply(ctx, { waitTimeoutMs: 200, laneTimeoutMs: 1000 })
+  await invoke(commands, 'p', 'update a.txt', agent)
+  const listener = listeners.get('agent/turn-stopping')
+  const started = Date.now()
+  await listener({ agent, turn: 1, signal: new AbortController().signal })
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 200, `waited too briefly: ${elapsed}ms`)
+  assert.ok(elapsed < 5000, `waited too long: ${elapsed}ms`)
+  const status = JSON.parse((await invoke(commands, 'lanes-status', '', agent)).text)
+  assert.equal(status.lanes[0].state, 'running')
+})

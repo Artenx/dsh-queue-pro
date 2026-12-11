@@ -6,8 +6,30 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const NS = 'lanes'
     const dictionaries = {
-      en: { parallel: 'Start in parallel', starting: 'Starting…', failed: 'Could not start lane' },
-      zh: { parallel: '并行开始', starting: '启动中…', failed: '车道启动失败' },
+      en: {
+        parallel: 'Start in parallel',
+        starting: 'Starting…',
+        failed: 'Could not start lane',
+        lanes: 'Parallel lanes',
+        laneStarting: 'starting',
+        laneRunning: 'running',
+        laneMerging: 'merging',
+        laneMerged: 'merged',
+        laneDone: 'done',
+        laneFailed: 'needs attention',
+      },
+      zh: {
+        parallel: '并行开始',
+        starting: '启动中…',
+        failed: '车道启动失败',
+        lanes: '并行车道',
+        laneStarting: '启动中',
+        laneRunning: '运行中',
+        laneMerging: '合并中',
+        laneMerged: '已合入',
+        laneDone: '已完成',
+        laneFailed: '需处理',
+      },
     }
 
     function textOf(content) {
@@ -81,6 +103,11 @@ window.__ModuleLoader__.load({
       preview: { flex: '1 1 auto', minWidth: 0, fontSize: '13px', color: 'var(--dsw-alias-label-secondary)' },
       actions: { display: 'flex', flex: 'none', alignItems: 'center', gap: '4px' },
       status: { flex: 'none', color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', whiteSpace: 'nowrap' },
+      laneStrip: { borderTop: '0.5px solid var(--dsw-alias-border-l1)', padding: '4px 0 2px' },
+      laneHeader: { boxSizing: 'border-box', display: 'flex', alignItems: 'center', gap: '8px', width: '100%', height: '28px', padding: '0 12px', color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' },
+      laneRow: { boxSizing: 'border-box', display: 'flex', alignItems: 'center', gap: '8px', width: '100%', minHeight: '26px', padding: '0 12px 0 34px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
+      laneLabel: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      laneState: { flex: 'none', whiteSpace: 'nowrap' },
       action: { display: 'grid', flex: 'none', placeItems: 'center', width: '28px', height: '28px', padding: 0, border: 'none', borderRadius: '999px', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer' },
       parallel: { color: 'var(--dsw-alias-brand-primary)' },
       editor: { flex: '1 1 auto', minWidth: '120px', resize: 'vertical', minHeight: '32px', maxHeight: '120px', padding: '4px 6px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 'var(--dsw-radius-sm, 4px)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: '13px' },
@@ -125,7 +152,8 @@ window.__ModuleLoader__.load({
           const running = useSession(session => session.running)
           const queueMutable = useSession(session => session.subagent === null || session.subagent.address.mode === 'continuable')
           const [editing, setEditing] = React.useState(null)
-          const [busy, setBusy] = React.useState(null)
+          const [busyIds, setBusyIds] = React.useState(() => new Set())
+          const [laneBoard, setLaneBoard] = React.useState(null)
           const [collapsed, setCollapsed] = React.useState(true)
 
           const rows = inbox && Array.isArray(inbox['next-turn']) ? inbox['next-turn'] : []
@@ -138,6 +166,51 @@ window.__ModuleLoader__.load({
           )))
           const pendingQueue = pendingSubmissions.filter(item => item.placement === 'queued' && !admitted.has(item.requestId))
           const rowCount = queue.length + pendingQueue.length
+          const laneRows = Array.isArray(laneBoard) ? laneBoard : []
+          const activeLaneRows = laneRows.filter(lane => lane.state === 'running'
+            || lane.state === 'starting' || lane.state === 'merging')
+
+          const markBusy = (id, on) => setBusyIds(current => {
+            const next = new Set(current)
+            if (on) next.add(id)
+            else next.delete(id)
+            return next
+          })
+
+          // Lane state only lives on the Host, so the strip refreshes the
+          // ordinary status command. It is read-only and advisory: a failure
+          // never blocks queue actions.
+          const refreshLanes = React.useCallback(async () => {
+            if (!remoteCommands || typeof remoteCommands.execute !== 'function') return
+            try {
+              const response = await remoteCommands.execute(sessionId, '/lanes-status', [], new AbortController().signal)
+              const execution = response && response.ok === true ? response.value : undefined
+              const result = execution && execution.result
+              if (!result || result.kind !== 'success' || typeof result.text !== 'string') return
+              const parsed = JSON.parse(result.text)
+              setLaneBoard(Array.isArray(parsed.lanes) ? parsed.lanes : [])
+            } catch {
+              // Status is advisory.
+            }
+          }, [])
+
+          React.useEffect(() => { void refreshLanes() }, [refreshLanes])
+
+          React.useEffect(() => {
+            if (activeLaneRows.length === 0) return undefined
+            let cancelled = false
+            let polls = 0
+            const timer = setInterval(() => {
+              if (cancelled) return
+              polls += 1
+              if (polls > 40) {
+                clearInterval(timer)
+                return
+              }
+              void refreshLanes()
+            }, 8000)
+            return () => { cancelled = true; clearInterval(timer) }
+          }, [activeLaneRows.length, refreshLanes])
 
           React.useEffect(() => {
             if (rowCount === 0 && !collapsed) setCollapsed(true)
@@ -145,7 +218,7 @@ window.__ModuleLoader__.load({
           }, [collapsed, editing, queue, queueMutable, rowCount])
 
           const applyAction = async (itemId, action, failure) => {
-            setBusy(itemId)
+            markBusy(itemId, true)
             try {
               await updateQueue(itemId, action)
               return true
@@ -153,7 +226,7 @@ window.__ModuleLoader__.load({
               notify('error', failure)
               return false
             } finally {
-              setBusy(current => current === itemId ? null : current)
+              markBusy(itemId, false)
             }
           }
 
@@ -165,20 +238,27 @@ window.__ModuleLoader__.load({
           }
 
           const startParallel = async row => {
-            setBusy(row.id)
+            markBusy(row.id, true)
             try {
               await promote(row.id)
+              await refreshLanes()
             } catch (error) {
               notify('error', error instanceof Error ? error.message : tLanes('failed'))
             } finally {
-              setBusy(current => current === row.id ? null : current)
+              markBusy(row.id, false)
             }
           }
 
-          if (rowCount === 0) return null
-          const interactionActive = queueMutable && (editing !== null || busy !== null)
+          if (rowCount === 0 && laneRows.length === 0) return null
+          const interactionActive = queueMutable && (editing !== null || busyIds.size > 0)
           const expanded = !collapsed || interactionActive
           const listVisible = rowCount === 1 || expanded
+          const laneStateText = lane => lane.state === 'starting' ? tLanes('laneStarting')
+            : lane.state === 'running' ? tLanes('laneRunning')
+              : lane.state === 'merging' ? tLanes('laneMerging')
+                : lane.state === 'merged' ? tLanes('laneMerged')
+                  : lane.state === 'done' && lane.mergeError === '' ? tLanes('laneDone')
+                    : tLanes('laneFailed')
           const actionButton = (label, icon, onClick, disabled, extraStyle) => h('button', {
             type: 'button', style: { ...styles.action, ...(extraStyle || {}) }, 'aria-label': label, title: label,
             disabled, onClick,
@@ -223,14 +303,14 @@ window.__ModuleLoader__.load({
                     queueMutable ? h('div', { style: styles.actions },
                       editing && editing.id === row.id
                         ? h(React.Fragment, null,
-                          actionButton(t('queue.save'), 'check', () => { void saveEdit() }, busy !== null || editing.text.trim() === ''),
-                          actionButton(t('queue.cancelEdit'), 'close', () => setEditing(null), busy !== null),
+                          actionButton(t('queue.save'), 'check', () => { void saveEdit() }, busyIds.has(row.id) || editing.text.trim() === ''),
+                          actionButton(t('queue.cancelEdit'), 'close', () => setEditing(null), busyIds.has(row.id)),
                         )
                         : h(React.Fragment, null,
-                          actionButton(tLanes('parallel'), 'parallel', () => { void startParallel(row) }, busy !== null, styles.parallel),
-                          actionButton(t('queue.edit'), 'edit', () => { if (text !== null) setEditing({ id: row.id, text }) }, busy !== null || text === null),
-                          actionButton(t('queue.remove'), 'trash', () => { void applyAction(row.id, { kind: 'remove' }, t('queue.removeFailed')) }, busy !== null),
-                          actionButton(t('queue.steer'), 'send', () => { void applyAction(row.id, { kind: 'steer' }, t('queue.steerFailed')) }, busy !== null || !running),
+                          actionButton(tLanes('parallel'), 'parallel', () => { void startParallel(row) }, busyIds.has(row.id), styles.parallel),
+                          actionButton(t('queue.edit'), 'edit', () => { if (text !== null) setEditing({ id: row.id, text }) }, busyIds.has(row.id) || text === null),
+                          actionButton(t('queue.remove'), 'trash', () => { void applyAction(row.id, { kind: 'remove' }, t('queue.removeFailed')) }, busyIds.has(row.id)),
+                          actionButton(t('queue.steer'), 'send', () => { void applyAction(row.id, { kind: 'steer' }, t('queue.steerFailed')) }, busyIds.has(row.id) || !running),
                         ),
                     ) : null,
                   )
@@ -252,6 +332,19 @@ window.__ModuleLoader__.load({
                   ) : null,
                 )) : null,
               ),
+              // Lane state row: the click removes the queue row, so without
+              // this the only feedback would be the bubble vanishing.
+              laneRows.length > 0 ? h('div', { style: styles.laneStrip, 'data-lane-strip': '' },
+                h('div', { style: styles.laneHeader },
+                  h('span', { style: styles.lead, 'aria-hidden': true }, h(Glyph, { name: 'parallel' })),
+                  h('span', { style: { flex: '1 1 auto', minWidth: 0 } },
+                    `${tLanes('lanes')} · ${laneRows.length}${activeLaneRows.length > 0 ? ` · ${activeLaneRows.length}` : ''}`),
+                ),
+                laneRows.slice(-3).map(lane => h('div', { key: String(lane.id), style: styles.laneRow },
+                  h('span', { style: styles.laneLabel, title: lane.demand }, `#${lane.id} ${lane.label || lane.demand || ''}`),
+                  h('span', { style: styles.laneState, title: lane.mergeError || '' }, laneStateText(lane)),
+                )),
+              ) : null,
             ),
           )
         }
@@ -283,8 +376,8 @@ window.__ModuleLoader__.load({
           },
         }, ExtendedQueueDock))
 
-        // 需求二（竞速）暂时搁置：车道板与「开竞速」入口已移除，
-        // 恢复时把 Host 侧的 raceRun 重新挂上命令即可。
+        // 需求二（竞速）暂时搁置：「开竞速」入口与择优逻辑已移除，
+        // 恢复时重新挂一条命令即可。
       },
     }
   },

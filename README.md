@@ -13,8 +13,10 @@ A DeepSeek Harness plugin. When a session is busy, each queued message row offer
   判定器也使用 `fork`，能看到前文；像“都清了吧”这种短回复会结合上一轮理解，而不是被当成孤立需求。
 - **Click-time context boundary / 点击时上下文边界.** The session sequence is captured when you click Start in parallel. Both judge and lane inherit only the last completed turn at or before that point; turns finished later never leak in.
   点击「并行开始」时固定 session 序号；判定器和车道只继承该点之前最后一个完整 turn，之后主会话新增的内容不会混入。
-- **Main turn waits / 主会话等待.** The main turn stays open while its lanes run. If a lane sends a question to the parent, the parent yields to handle it and waits again on the next pass.
-  车道运行期间主会话保持打开；如果车道向父会话提问，主会话会先处理问题，下一轮再继续等待。
+- **Main turn waits, bounded / 主会话等待但有上限.** The main turn stays open while its lanes are starting, running or merging. If a lane sends a question to the parent, the parent yields to handle it and waits again on the next pass. Waiting is capped by `waitTimeoutMs` (default `laneTimeoutMs + 60s`) so a stuck git operation cannot hang the session.
+  车道处于启动/运行/合并阶段时主会话保持打开；车道向父会话提问时先处理问题，下一轮再等待。等待有 `waitTimeoutMs` 上限（默认 `laneTimeoutMs + 60s`），不会因 git 卡住而永久挂起。
+- **Visible lane state / 车道状态可见.** The queue dock keeps a lane strip showing each lane's state (starting, running, merging, merged, done, needs attention) and refreshes while a lane is active.
+  排队气泡下多一条车道状态行，显示每条车道的状态（启动中/运行中/合并中/已合入/已完成/需处理），运行期间自动刷新。
 - **Shared when safe / 安全时就共用.** Pure read-only requests touch no git. Code work with no collision risk continues on the current branch, in the same workspace.
   纯查询类需求完全不碰 git；需要改代码且无冲突风险时，在当前分支、同一工作区继续。
 - **Isolated only on conflict / 只在冲突时隔离.** A real collision risk is the only reason to create a fresh git worktree plus branch.
@@ -56,9 +58,9 @@ npm test
 npm run check
 ```
 
-The test suite uses Node's built-in test runner and temporary git repositories. It covers queue promotion, context-aware judgement, shared and isolated modes, merge success/conflict, cleanup, rollback, attachment rejection, and the client slot contract.
+The test suite uses Node's built-in test runner and temporary git repositories. It covers queue promotion, context-aware judgement, the click-time context boundary, shared and isolated modes, merge success/conflict, cleanup, rollback, attachment rejection, commit-failure notification, the bounded main-turn wait, and the client slot contract.
 
-测试使用 Node 内置测试运行器与临时 git 仓库，覆盖排队转化、上下文判定、共享/隔离模式、合并成功与冲突、自动清理、失败回滚、附件拒绝以及客户端 slot 契约。
+测试使用 Node 内置测试运行器与临时 git 仓库，覆盖排队转化、上下文判定、点击时上下文边界、共享/隔离模式、合并成功与冲突、自动清理、失败回滚、附件拒绝、提交失败通知、有上限的主会话等待以及客户端 slot 契约。
 
 ## Limitations / 限制
 

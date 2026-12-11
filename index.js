@@ -1,23 +1,19 @@
 /**
- * `@local/dsh-lanes` — parallel board (M0).
+ * `dsh-queue-pro` — run queued messages as background lanes.
  *
- * One session hosts background lanes: each lane is an in-process subagent
- * (`spawn` provider) started in its own git worktree, so it never queues
- * behind the current turn and never edits the main working tree. The lane
- * runs the acceptance command itself and reports a structured verdict; the
- * subagent manager then posts the completion notice into this session.
- *
- * M0 keeps the surface deliberately small: a `/p` command, an in-memory lane
- * registry, per-lane worktrees under `<repo>/.dsh/lanes`, and a Host-side
- * commit of a passing lane. Projection, the dock strip, multi-lane boards,
- * races and adoption land in later milestones.
+ * A queued message can be promoted out of the queue and into an in-process
+ * `fork` subagent seeded with the session's last completed turn. The lane runs
+ * beside the current turn instead of behind it, and reports a structured
+ * `summary` + `files` result. There is no acceptance verdict here: judging
+ * whether the work is good belongs to the race milestone, which is not
+ * registered.
  *
  * The bundle imports nothing: a profile-linked local package cannot resolve
  * `@deepseek-ai/*` helpers, and one unresolvable import makes the whole row
  * fail to activate.
  */
 
-export const name = 'lanes'
+export const name = 'queue-pro'
 export const inject = ['commands', 'shell']
 
 /**
@@ -49,7 +45,7 @@ const JUDGE_SCHEMA = {
 /**
  * Read the plugin row's config without trusting its shape.
  * @param {unknown} raw - the row's `config`.
- * @returns {{ worktreeRoot: string, maxLanes: number, laneTimeoutMs: number }} resolved settings.
+ * @returns {{ worktreeRoot: string, maxLanes: number, laneTimeoutMs: number, waitTimeoutMs: number }} resolved settings.
  */
 function readConfig(raw) {
   const source = raw !== null && typeof raw === 'object' ? raw : {}
@@ -62,7 +58,12 @@ function readConfig(raw) {
   const laneTimeoutMs = Number.isSafeInteger(source.laneTimeoutMs) && source.laneTimeoutMs >= 1000
     ? source.laneTimeoutMs
     : DEFAULT_LANE_TIMEOUT_MS
-  return { worktreeRoot, maxLanes, laneTimeoutMs }
+  // How long the main turn may stay open waiting for lanes. Defaults to one
+  // lane timeout plus slack, so a stuck git operation cannot hang a session.
+  const waitTimeoutMs = Number.isSafeInteger(source.waitTimeoutMs) && source.waitTimeoutMs >= 100
+    ? source.waitTimeoutMs
+    : laneTimeoutMs + 60_000
+  return { worktreeRoot, maxLanes, laneTimeoutMs, waitTimeoutMs }
 }
 
 /**
@@ -209,13 +210,40 @@ export function apply(ctx, config) {
     if (own.length === 0) return `并行台：暂无车道。${USAGE}`
     const rows = own.map(lane => {
       const state = lane.state === 'running' ? '运行中'
-        : lane.state === 'passed' ? '通过'
-          : lane.state === 'failed' ? '未通过'
-            : lane.state
+        : lane.state === 'starting' ? '启动中'
+          : lane.state === 'merging' ? '合并中'
+            : lane.state === 'merged' ? '已合入'
+              : lane.state === 'done' ? '已完成'
+                : lane.state === 'failed' ? '失败'
+                  : lane.state
       return `#${lane.id} ${lane.demandLabel}  ·  ${state}  ·  ${lane.branch}`
     })
-    const running = own.filter(lane => lane.state === 'running' || lane.state === 'starting').length
+    const running = own.filter(lane => lane.state === 'running' || lane.state === 'starting' || lane.state === 'merging').length
     return [`并行台：${own.length} 条车道 · ${running} 运行中`, ...rows, USAGE].join('\n')
+  }
+
+  /** Lanes that still occupy a slot: starting, running, or merging. */
+  function liveLaneCount(sessionId) {
+    return [...lanes.values()].filter(lane => lane.sessionId === sessionId
+      && (lane.state === 'starting' || lane.state === 'running' || lane.state === 'merging')).length
+  }
+
+  /** Live lanes plus the promotion hand-off currently in flight. */
+  function laneLoad(sessionId) {
+    return liveLaneCount(sessionId) + (pendingPromotions.has(sessionId) ? 1 : 0)
+  }
+
+  /** Post one plain-text notice into the session, tolerating a closed inbox. */
+  function notifySession(agent, text, summary) {
+    if (!agent || typeof agent.followup !== 'function') return
+    try {
+      agent.followup({
+        content: [{ type: 'text', text }],
+        source: { kind: 'farmers', form: 'notice', summary },
+      })
+    } catch {
+      // The status query still exposes the failure.
+    }
   }
 
   /** Resolve the session's directory; fall back to the host's cwd. */
@@ -365,23 +393,30 @@ export function apply(ctx, config) {
           if (!committed) {
             lane.mergeError = '车道改动未能提交，已保留 worktree 供检查'
             lane.state = 'done'
+            notifySession(
+              lane.agent,
+              `并行台：车道 #${lane.id} 完成了工作，但改动未能提交。${lane.mergeError}。分支 ${lane.branch} 与 worktree 已保留。`,
+              `lane ${lane.id} commit failed`,
+            )
             return
           }
           const result = await mergeLane(lane, lane.baseDir, lane.controller ? lane.controller.signal : undefined)
           lane.state = result.ok ? 'merged' : 'done'
-          if (!result.ok && lane.agent && typeof lane.agent.followup === 'function') {
-            try {
-              lane.agent.followup({
-                content: [{ type: 'text', text: `并行台：车道 #${lane.id} 未能自动合入。${lane.mergeError || '请检查分支与工作树。'}分支 ${lane.branch} 已保留。` }],
-                source: { kind: 'farmers', form: 'notice', summary: `lane ${lane.id} merge failed` },
-              })
-            } catch {
-              // The status query still exposes mergeError.
-            }
+          if (!result.ok) {
+            notifySession(
+              lane.agent,
+              `并行台：车道 #${lane.id} 未能自动合入。${lane.mergeError || '请检查分支与工作树。'}分支 ${lane.branch} 已保留。`,
+              `lane ${lane.id} merge failed`,
+            )
           }
         } catch (error) {
           lane.mergeError = clipLine(error instanceof Error ? error.message : String(error), ERROR_CLIP)
           lane.state = 'done'
+          notifySession(
+            lane.agent,
+            `并行台：车道 #${lane.id} 合入时出错。${lane.mergeError}分支 ${lane.branch} 已保留。`,
+            `lane ${lane.id} merge error`,
+          )
         }
       })()
     }
@@ -395,7 +430,9 @@ export function apply(ctx, config) {
    * directory on the current branch — and needs no git repository at all.
    */
   async function startLane(invocation, demand, options = {}) {
-    const backend = typeof options.backend === 'string' ? options.backend : 'spawn'
+    // `fork` is the default: every lane must inherit the click-time context
+    // boundary, including the manual `/p` entry point.
+    const backend = typeof options.backend === 'string' ? options.backend : 'fork'
     const isolated = options.mode !== 'shared'
     if (!ctx.shell) return { kind: 'error', text: '并行台：shell 服务不可用，无法创建 worktree。' }
     const subagents = ctx.get('subagents')
@@ -406,9 +443,7 @@ export function apply(ctx, config) {
     }
     reservations.add(invocation.agent.id)
     try {
-    const running = [...lanes.values()].filter(lane => lane.sessionId === invocation.agent.id
-      && (lane.state === 'running' || lane.state === 'starting')).length
-    if (running >= settings.maxLanes) {
+    if (liveLaneCount(invocation.agent.id) >= settings.maxLanes) {
       return { kind: 'error', text: `并行台：已达并行上限 ${settings.maxLanes}，先等一条车道结束（/p 查看）。` }
     }
 
@@ -626,172 +661,6 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Create one race candidate's checkout. Each candidate gets its own branch
-   * so failures never touch the main tree.
-   */
-  async function createRaceWorktree(base, repoRoot, runId, index) {
-    const branch = `farmers/race/${runId}/lane-${index + 1}`
-    const root = settings.worktreeRoot.startsWith('/')
-      ? settings.worktreeRoot.replace(/\/+$/, '')
-      : `${repoRoot}/${settings.worktreeRoot.replace(/\.\//g, '').replace(/\/+$/, '')}`
-    const containerPath = `${root}/${runId}/lane-${index + 1}`
-    const sameFilesystemRoot = base === repoRoot || base.startsWith(`${repoRoot}/`)
-    const agentPath = !sameFilesystemRoot && containerPath.startsWith(repoRoot)
-      ? `${base}${containerPath.slice(repoRoot.length)}`
-      : containerPath
-    const added = await exec(
-      `git worktree add -b ${JSON.stringify(branch)} ${JSON.stringify(containerPath)} HEAD`,
-      base,
-      120_000,
-    )
-    if (added.exitCode !== 0) return null
-    return { branch, containerPath, agentPath }
-  }
-
-  /** Smallest-diff comparison used to pick the adopted candidate. */
-  async function changedLines(dir) {
-    const stat = await exec('git diff --shortstat HEAD', dir, 30_000)
-    const numbers = stat.stdout.match(/\d+/g)
-    if (numbers === null) return 0
-    return numbers.map(Number).reduce((sum, value) => sum + value, 0)
-  }
-
-  /**
-   * Race several candidate lanes on one demand: different models and/or
-   * different prompts, each on its own branch. The smallest passing candidate
-   * is merged back; the rest keep their branches for inspection.
-   */
-  async function raceRun(invocation, spec, signal) {
-    const subagents = ctx.get('subagents')
-    if (!subagents) return { ok: false, text: 'subagents 服务不可用' }
-    if (!ctx.shell) return { ok: false, text: 'shell 服务不可用' }
-
-    const lanes = Array.isArray(spec.lanes) ? spec.lanes : []
-    if (lanes.length < 2 || lanes.length > 4) return { ok: false, text: '竞速需要 2–4 条车道' }
-    for (const lane of lanes) {
-      if (!lane || typeof lane.provider !== 'string' || typeof lane.model !== 'string'
-        || lane.provider.trim() === '' || lane.model.trim() === '') {
-        return { ok: false, text: '每条车道都需要 provider 与 model' }
-      }
-    }
-
-    const base = await currentDirectory(invocation.agent, signal)
-    const repo = await exec('git rev-parse --show-toplevel', base, 30_000, signal)
-    const repoRoot = repo.exitCode === 0 ? repo.stdout.trim() : ''
-    if (repoRoot === '') return { ok: false, text: '竞速需要 git 仓库（每条车道要独立分支）' }
-
-    const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 4)}`
-    const started = []
-    for (const [index, lane] of lanes.entries()) {
-      const slot = await createRaceWorktree(base, repoRoot, runId, index)
-      if (slot === null) {
-        await finishRace(invocation.agent, runId, started, base, `第 ${index + 1} 条车道的 worktree 创建失败`)
-        return { ok: false, text: 'worktree 创建失败' }
-      }
-      started.push({ index, spec: lane, ...slot, passed: false, summary: '' })
-    }
-
-    const promptText = lanePrompt({
-      mode: 'isolated',
-      demand: spec.demand,
-      contract: spec.contract,
-      worktree: started[0].agentPath,
-      branch: started[0].branch,
-    })
-
-    // Detached execution: the command returns immediately and the outcome
-    // arrives as a follow-up notice in the session.
-    void (async () => {
-      const candidates = started.map(candidate => {
-        const turn = Promise.resolve().then(() => subagents.startActivation({
-          provider: 'fork',
-          label: `race-${runId}-${candidate.index + 1}`,
-          parent: invocation.agent,
-          cwd: candidate.agentPath,
-          signal,
-          delivery: 'caller',
-          agentOptions: { provider: candidate.spec.provider, model: candidate.spec.model },
-          outputSchema: OUTPUT_SCHEMA,
-          prompt: [{
-            type: 'text',
-            text: candidate.spec.prompt && candidate.spec.prompt.trim() !== ''
-              ? `${promptText}\n\n本车道的额外策略：${candidate.spec.prompt}`
-              : promptText,
-          }],
-        }).catch(() => null))
-        return { candidate, turn }
-      })
-      for (const entry of candidates) {
-        const activation = await entry.turn
-        if (activation === null) {
-          entry.candidate.summary = '车道启动失败'
-          continue
-        }
-        try {
-          const result = await Promise.resolve(activation.result)
-          try { void activation.dispose().catch(() => {}) } catch { /* ignore */ }
-          const structured = result && typeof result === 'object' ? result.structured : undefined
-          entry.candidate.passed = Boolean(structured && structured.passed === true && result.stopReason === 'completed')
-          entry.candidate.summary = structured && typeof structured.summary === 'string' ? structured.summary : ''
-          entry.candidate.diff = await changedLines(entry.candidate.agentPath)
-        } catch (error) {
-          entry.candidate.summary = clipLine(error instanceof Error ? error.message : String(error), 160)
-        }
-      }
-      await finishRace(invocation.agent, runId, started, base, null)
-    })()
-
-    return { ok: true, text: `竞速已启动：${lanes.length} 条车道 · runId ${runId}` }
-  }
-
-  /** Rank, adopt the smallest passing candidate, and post the outcome notice. */
-  async function finishRace(agent, runId, candidates, base, failure) {
-    let adopted = null
-    if (failure === null) {
-      const passing = candidates.filter(candidate => candidate.passed)
-        .sort((a, b) => (a.diff ?? 0) - (b.diff ?? 0))
-      adopted = passing.length > 0 ? passing[0] : null
-      if (adopted !== null) {
-        const committed = await exec('git add -A', adopted.agentPath, 120_000)
-        if (committed.exitCode === 0) {
-          await exec('git commit -q -m "farmers race candidate"', adopted.agentPath, 120_000)
-          const merged = await exec(`git merge --no-ff ${adopted.branch} --no-edit`, base, 120_000)
-          if (merged.exitCode !== 0) {
-            await exec('git merge --abort', base, 60_000)
-            adopted.mergeConflict = true
-          } else {
-            adopted.merged = true
-            await exec(`git worktree remove --force ${JSON.stringify(adopted.containerPath)}`, base, 60_000)
-            await exec(`git branch -D ${JSON.stringify(adopted.branch)}`, base, 30_000)
-          }
-        }
-      }
-    }
-
-    const lines = [
-      failure === null
-        ? `竞速结果 · runId ${runId}`
-        : `竞速失败 · runId ${runId}：${failure}`,
-    ]
-    for (const candidate of candidates) {
-      const state = candidate.mergeConflict === true ? '需手动解冲突'
-        : candidate.passed ? '通过' : '未通过'
-      lines.push(`lane ${candidate.index + 1} · ${candidate.spec.provider}/${candidate.spec.model} · ${state} · +${candidate.diff ?? 0} 行`)
-    }
-    lines.push(adopted === null
-      ? '没有车道通过，分支与 worktree 已保留'
-      : `已采纳 lane ${adopted.index + 1}（${adopted.branch}）${adopted.mergeConflict === true ? '，合并冲突已 abort，需手动处理' : '，已合入主分支'}`)
-    try {
-      agent.followup({
-        content: [{ type: 'text', text: lines.join('\n') }],
-        source: { kind: 'farmers', form: 'notice', summary: `race ${runId}` },
-      })
-    } catch {
-      // A notice failure must not lose the race record already written to git.
-    }
-  }
-
-  /**
    * Promote one exact queued message into a lane. The queue occurrence is
    * removed before any asynchronous work, so the running turn cannot claim
    * it between the click and the hand-off.
@@ -813,8 +682,8 @@ export function apply(ctx, config) {
     // Synchronous click-time cut. Later turns completed while the judge or
     // worktree setup runs must not leak into this lane's context.
     const boundarySeq = agent.session && Number.isSafeInteger(agent.session.seq) ? agent.session.seq : -1
-    pendingPromotions.add(sessionId)
 
+    pendingPromotions.add(sessionId)
     try {
       agent.inbox.remove(message.id)
       const judgement = await judgeDemand(agent, demand, signal, boundarySeq)
@@ -856,9 +725,7 @@ export function apply(ctx, config) {
 
   /** Whether this session still has a lane that the main turn should wait for. */
   function hasActiveLanes(sessionId) {
-    return pendingPromotions.has(sessionId) || reservations.has(sessionId)
-      || [...lanes.values()].some(lane => lane.sessionId === sessionId
-      && (lane.state === 'starting' || lane.state === 'running' || lane.state === 'merging'))
+    return laneLoad(sessionId) > 0
   }
 
   /**
@@ -871,8 +738,13 @@ export function apply(ctx, config) {
     if (!agent || !hasActiveLanes(agent.id)) return
     if (!subagents || typeof subagents.waitForTreeWork !== 'function') return
     if (payload.signal && payload.signal.aborted) return
+    // Waiting is bounded: a lane stuck in git (lock, mirror lag) must not keep
+    // the main turn open forever. The lane's own timer aborts it at
+    // `laneTimeoutMs`, so one timeout plus slack is the most to wait.
+    const deadline = Date.now() + settings.waitTimeoutMs
     while (hasActiveLanes(agent.id)) {
       if (payload.signal && payload.signal.aborted) return
+      if (Date.now() >= deadline) return
       if (agent.inbox && (agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0)) return
       await Promise.race([
         Promise.resolve().then(() => subagents.waitForTreeWork(agent)).catch(() => false),
@@ -962,7 +834,4 @@ export function apply(ctx, config) {
       }),
     }),
   }))
-
-  // 需求二（竞速）暂时搁置：createRaceWorktree / raceRun / finishRace 三个
-  // 函数已写好但未注册任何入口，恢复时重新挂一条命令即可。
 }
